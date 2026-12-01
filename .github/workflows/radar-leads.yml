@@ -1,19 +1,28 @@
 name: Radar - empresas novas de SP (base aberta do CNPJ)
-# Funciona sozinho: roda todo dia útil às 7h de Brasília. Se o mês já foi enviado à Arizona (marca no cache do GitHub),
-# termina em segundos. Cada arquivo da Receita é baixado num job próprio e guardado no cache do GitHub assim que chega
-# inteiro: se a Receita derrubar o download ou o tempo acabar, a rodada seguinte baixa só o que faltou (antes, uma queda
-# perdia tudo e o download inteiro não cabia no limite de tempo do job). A Arizona ignora empresa repetida.
+# Funciona sozinho: roda a cada 3 horas. Se o mês já foi enviado à Arizona (marca no cache do GitHub), termina em segundos.
+# O servidor da Receita (arquivos.receitafederal.gov.br) passa horas, às vezes dias, derrubando toda conexão vinda da nuvem
+# ("Connection reset by peer" ainda no aperto de mão do TLS) e depois volta a funcionar normalmente (24 a 26/11 e 30/11 a
+# 01/12/2026: nada; 01/12 depois das 13h50 UTC: 16 arquivos em 5 horas). Por isso:
+#   1. o job "base" sonda o servidor pedindo só 1 KB; se estiver recusando, a rodada termina ali, sem erro, e a próxima
+#      (em até 3 horas) tenta de novo;
+#   2. cada arquivo é baixado num job próprio e guardado no cache do GitHub assim que chega inteiro; o pedaço já baixado
+#      também fica guardado, e a rodada seguinte continua dele;
+#   3. se o servidor parar de mandar bytes no meio (5 tentativas seguidas sem avanço), o job desiste em minutos, em vez de
+#      ficar 2 horas insistindo.
+# Só o job "envia" fala com a Arizona, uma vez por mês da base; a Arizona ignora empresa repetida e manda os e-mails aos
+# poucos (limite diário, teto mensal, horário comercial, saída da lista), sem nada mudar aqui.
 on:
   schedule:
-    - cron: '0 10 * * 1-5'
+    - cron: '23 */3 * * *'
   workflow_dispatch:
     inputs:
       base:
-        description: 'Mês da base da Receita (AAAA-MM). Vazio = a mais recente. Ex.: 2026-10 traz as empresas abertas em setembro.'
+        description: 'Mês da base da Receita (AAAA-MM). Vazio = a mais recente. Ex.: 2026-11 traz as empresas abertas em outubro.'
         required: false
         default: ''
 permissions:
   contents: read
+  actions: write           # só para apagar do cache as bases antigas da Receita (o cache do repositório tem limite de 10 GB)
   id-token: write          # token OIDC do GitHub, conferido pela Arizona (sem senha guardada)
 concurrency:
   group: radar-leads
@@ -25,9 +34,10 @@ jobs:
     outputs:
       BASE: ${{ steps.b.outputs.BASE }}
       ALVO: ${{ steps.b.outputs.ALVO }}
+      PRONTO: ${{ steps.b.outputs.PRONTO }}
       feito: ${{ steps.feito.outputs.cache-hit }}
     steps:
-      - name: Descobre a base mais recente da Receita
+      - name: Descobre a base mais recente da Receita e confere se o servidor está entregando arquivos
         id: b
         env:
           BASE_PEDIDA: ${{ github.event.inputs.base }}
@@ -35,32 +45,51 @@ jobs:
           T=YggdBLfdninEJX9; B=https://arquivos.receitafederal.gov.br/public.php/webdav
           M="$BASE_PEDIDA"
           if [ -n "$M" ] && ! echo "$M" | grep -qE '^[0-9]{4}-[0-9]{2}$'; then echo "::error::base deve ser AAAA-MM"; exit 1; fi
-          for i in 1 2 3 4 5 6; do
+          for i in 1 2 3; do
             [ -n "$M" ] && break
-            M=$(curl -sS -m 120 -u "$T:" -X PROPFIND -H 'Depth: 1' "$B/" | grep -oE '[0-9]{4}-[0-9]{2}' | sort -u | tail -1 || true)
-            [ -n "$M" ] && break; echo "lista da Receita sem resposta (tentativa $i), esperando"; sleep 60
+            M=$(curl -sS -m 90 -u "$T:" -X PROPFIND -H 'Depth: 1' "$B/" | grep -oE '[0-9]{4}-[0-9]{2}' | sort -u | tail -1 || true)
+            [ -n "$M" ] && break; echo "lista da Receita sem resposta (tentativa $i), esperando"; sleep 45
           done
           if [ -z "$M" ]; then
-            for c in $(date +%Y-%m) $(date -d "$(date +%Y-%m-01) -1 month" +%Y-%m); do
-              if curl -sS -m 120 -u "$T:" -o /dev/null -w '%{http_code}' -I "$B/$c/Cnaes.zip" | grep -q 200; then M=$c; break; fi
-            done
+            echo "PRONTO=nao" >> $GITHUB_OUTPUT
+            echo "::warning::Servidor de dados abertos da Receita recusando conexões agora; a próxima rodada (em até 3 horas) tenta de novo"; exit 0
           fi
-          if [ -z "$M" ]; then echo "::error::Servidor de dados abertos da Receita fora do ar; o radar tenta de novo no próximo dia útil"; exit 1; fi
           ALVO=$(date -d "$M-01 -1 month" +%Y%m); echo "base $M, empresas abertas em $ALVO"
           echo "ALVO=$ALVO" >> $GITHUB_OUTPUT; echo "BASE=$M" >> $GITHUB_OUTPUT; echo "ALVO=$ALVO" >> $GITHUB_ENV
+          # sonda: só o primeiro 1 KB de um arquivo. Listar a pasta às vezes funciona enquanto o download é recusado.
+          for i in 1 2 3; do
+            c=$(curl -sS -m 60 -r 0-1023 -u "$T:" -o /dev/null -w '%{http_code}' "$B/$M/Cnaes.zip" 2>/dev/null || true)
+            if [ "$c" = 206 ] || [ "$c" = 200 ]; then echo "PRONTO=sim" >> $GITHUB_OUTPUT; echo "servidor entregando arquivos"; exit 0; fi
+            echo "sonda sem resposta (tentativa $i, código ${c:-nenhum})"; sleep 45
+          done
+          echo "PRONTO=nao" >> $GITHUB_OUTPUT
+          echo "::warning::A Receita lista a base $M, mas está recusando os downloads agora; a próxima rodada (em até 3 horas) tenta de novo"
       - name: Confere se este mês já foi enviado
         id: feito
+        if: steps.b.outputs.ALVO != ''
         uses: actions/cache/restore@v4
         with:
           path: feito.txt
           key: radar-feito-${{ env.ALVO }}
           lookup-only: true
+      - name: Apaga do cache os arquivos de bases antigas da Receita (libera espaço; só na rodada automática)
+        if: steps.b.outputs.BASE != '' && github.event.inputs.base == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.b.outputs.BASE }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key radar-rf- --limit 500 --json id,key -q '.[] | "\(.id) \(.key)"' | while read -r id key; do
+            case "$key" in
+              radar-rf-$BASE-*|radar-rf-parte-$BASE-*) ;;
+              *) gh cache delete -R "$GITHUB_REPOSITORY" "$id" >/dev/null 2>&1 && echo "apagado do cache: $key" ;;
+            esac
+          done || echo "::warning::não consegui limpar o cache antigo (segue normalmente)"
 
   baixa:
     needs: base
-    if: needs.base.outputs.feito != 'true'
+    if: needs.base.outputs.feito != 'true' && needs.base.outputs.PRONTO == 'sim'
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 300    # Estabelecimentos0 tem 2,3 GB e levou 3h30 em 01/12/2026
     strategy:
       fail-fast: false
       max-parallel: 1        # um download por vez: com 3 ao mesmo tempo o servidor da Receita derrubava quase todas as conexões (24/11/2026)
@@ -90,12 +119,23 @@ jobs:
         run: |
           T=YggdBLfdninEJX9; B=https://arquivos.receitafederal.gov.br/public.php/webdav
           mkdir -p /tmp/rf && cd /tmp/rf
+          tam() { stat -c %s $F.zip 2>/dev/null || echo 0; }
+          echo "começa com $(tam) bytes já baixados"
+          parado=0
           # o servidor da Receita derruba a conexão no meio dos arquivos grandes: retoma de onde parou (-C -)
-          for t in $(seq 1 20); do
-            if curl -sS -m 1800 -C - --retry 5 --retry-delay 15 --retry-all-errors -u "$T:" -o $F.zip "$B/$BASE/$F.zip" && unzip -tq $F.zip >/dev/null 2>&1; then
-              ls -la $F.zip; exit 0
+          for t in $(seq 1 40); do
+            antes=$(tam)
+            if curl -sS -m 1800 -C - --retry 2 --retry-delay 10 --retry-all-errors -u "$T:" -o $F.zip "$B/$BASE/$F.zip"; then
+              if unzip -tq $F.zip >/dev/null 2>&1; then ls -la $F.zip; exit 0; fi
+              echo "$F.zip chegou inteiro, mas corrompido: apaga e baixa de novo"; rm -f $F.zip; parado=0; continue
             fi
-            echo "$F.zip interrompido (tentativa $t, $(stat -c %s $F.zip 2>/dev/null || echo 0) bytes até agora), retomando"; sleep $(( t < 10 ? 30 * t : 300 ))
+            depois=$(tam)
+            if [ "$depois" -gt "$antes" ]; then parado=0; else parado=$((parado + 1)); fi
+            echo "$F.zip interrompido (tentativa $t, $depois bytes até agora, $parado tentativas seguidas sem avanço)"
+            if [ $parado -ge 5 ]; then
+              echo "::warning::A Receita parou de entregar $F.zip; o pedaço baixado fica guardado e a próxima rodada (em até 3 horas) continua dele"; exit 1
+            fi
+            sleep $(( t < 6 ? 20 * t : 120 ))
           done
           echo "::error::$F.zip não baixou inteiro; a próxima rodada baixa só o que faltou"; exit 1
       - name: Guarda o pedaço baixado, para a próxima rodada continuar dele
@@ -105,15 +145,24 @@ jobs:
           path: /tmp/rf/${{ matrix.arq }}.zip
           key: radar-rf-parte-${{ needs.base.outputs.BASE }}-${{ matrix.arq }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Guarda no cache
-        if: steps.tem.outputs.cache-hit != 'true'
+        if: steps.baixa.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: /tmp/rf/${{ matrix.arq }}.zip
           key: radar-rf-${{ needs.base.outputs.BASE }}-${{ matrix.arq }}
+      - name: Apaga os pedaços deste arquivo, que não servem mais
+        if: steps.baixa.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          K: radar-rf-parte-${{ needs.base.outputs.BASE }}-${{ matrix.arq }}-
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key "$K" --limit 100 --json id -q '.[].id' | while read -r id; do
+            gh cache delete -R "$GITHUB_REPOSITORY" "$id" >/dev/null 2>&1 || true
+          done || true
 
   envia:
     needs: [base, baixa]
-    if: needs.base.outputs.feito != 'true'
+    if: needs.base.outputs.feito != 'true' && needs.base.outputs.PRONTO == 'sim'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
