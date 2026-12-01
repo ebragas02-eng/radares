@@ -9,7 +9,7 @@ Uso:
 Regras (decisões do Emerson, 14/11/2026): só SP, só ativas, só matriz, sem MEI, só empresas (natureza 2xxx),
 contato direto com o empresário: e-mail que aparece em 2 ou mais empresas novas é de contabilidade e fica de fora.
 O log mostra só contagens; nomes e e-mails vão direto à Arizona, sem passar por arquivo nem pelo log."""
-import collections, csv, glob, io, json, os, re, sys, unicodedata, urllib.request, zipfile
+import collections, csv, glob, io, json, os, re, sys, time, unicodedata, urllib.error, urllib.request, zipfile
 
 API = os.environ.get('VIG_API', 'https://painel.arizonamarcas.com.br')
 EMAIL = re.compile(r'^[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,24}$')
@@ -120,12 +120,29 @@ def token_github():
     return json.load(urllib.request.urlopen(req, timeout=30))['value']
 
 
+# O Cloudflare da Arizona barra o agente padrão do Python ("Python-urllib", erro 1010 com HTTP 403, visto em 01/12/2026):
+# a rotina se identifica pelo nome. A segurança continua no token OIDC do GitHub, conferido pela Arizona.
+AGENTE = 'ArizonaRadar/1.0 (+https://github.com/ebragas02-eng/radares)'
+
+
 def envia(rota, corpo):
-    req = urllib.request.Request(API + rota, data=json.dumps(corpo).encode(), method='POST',
-                                 headers={'Authorization': 'Bearer ' + token_github(), 'content-type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=300) as r:
-        res = json.load(r)
-    print('resposta:', {k: res.get(k) for k in ('ok', 'recebidos', 'novos', 'erro')})
+    dados = json.dumps(corpo).encode()
+    for t in range(1, 4):
+        req = urllib.request.Request(API + rota, data=dados, method='POST',
+                                     headers={'Authorization': 'Bearer ' + token_github(), 'content-type': 'application/json', 'user-agent': AGENTE})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                res = json.load(r)
+            print('resposta:', {k: res.get(k) for k in ('ok', 'recebidos', 'novos', 'erro')})
+            return
+        except urllib.error.HTTPError as e:
+            # só o código e o começo da página de erro (o pedido nunca é impresso: tem nomes e e-mails)
+            print('Arizona respondeu', e.code, '(tentativa', t, '):', re.sub(r'\s+', ' ', e.read(300).decode('utf-8', 'replace'))[:200])
+            if e.code < 500 and e.code != 429: raise SystemExit(1)
+        except (urllib.error.URLError, TimeoutError) as e:
+            print('Arizona sem resposta (tentativa', t, '):', type(e).__name__)
+        time.sleep(30 * t)
+    raise SystemExit(1)
 
 
 if __name__ == '__main__':
