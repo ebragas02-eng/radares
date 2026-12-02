@@ -66,9 +66,12 @@ jobs:
           fi
           FEITA=$(grep -oE '^[0-9]{4}$' ultima.txt 2>/dev/null | head -1 || true)
           echo "última processada: ${FEITA:-nenhuma}"
-          set +e; ULT=$(python3 ferramentas/radar/rpi.py ultima --desde "${FEITA:-$SEMENTE}"); st=$?; set -e
+          set +e; ULT=$(python3 ferramentas/radar/rpi.py ultima --desde "${FEITA:-$SEMENTE}" 2>/tmp/rpi.err); st=$?; set -e
+          cat /tmp/rpi.err
           if [ $st -ne 0 ] || [ -z "$ULT" ]; then
-            echo "::warning::O INPI não respondeu de forma conclusiva agora; a rodada de amanhã tenta de novo"; exit 0
+            # diagnóstico curto (só endereço público, código e tipo de erro)
+            d=$(curl -sS -m 60 -r 0-3 -o /dev/null -w 'http %{http_code}, ip %{remote_ip}' "https://revistas.inpi.gov.br/txt/RM${FEITA:-$SEMENTE}.zip" 2>&1 | tr '\n' ' ' | cut -c1-200)
+            echo "::warning::O INPI não respondeu de forma conclusiva agora; a rodada de amanhã tenta de novo. Último erro: $(tail -1 /tmp/rpi.err | cut -c1-120). curl: $d"; exit 0
           fi
           if [ -n "$FEITA" ]; then INI=$((FEITA + 1)); else INI=$((ULT - PRIMEIRA + 1)); fi
           [ $INI -lt $((ULT - MAX_RPIS + 1)) ] && INI=$((ULT - MAX_RPIS + 1))
