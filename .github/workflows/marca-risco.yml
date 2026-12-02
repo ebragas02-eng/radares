@@ -1,0 +1,296 @@
+name: Radar - marca em risco (RPI da semana, pedidos sem procurador)
+# Toda RPI de marcas (terça-feira) traz pedidos de empresas SEM procurador que receberam oposição, exigência ou indeferimento.
+# Esta rotina acha a RPI nova, separa esses casos, acha o e-mail da empresa na base aberta do CNPJ (a mesma que o radar de
+# empresas novas já guarda no cache deste repositório) e manda à Arizona por token do GitHub (OIDC, sem senha guardada).
+# A Arizona ignora caso repetido e manda o aviso aos poucos (limite diário, cota gratuita, saída da lista).
+#   1. sem número fixo: a última RPI é descoberta a partir da última já processada (marca no cache), em saltos e busca
+#      binária, conferindo que o arquivo é um ZIP de verdade (rpi.py);
+#   2. o INPI derruba conexões (SSL) de vez em quando: cada consulta tenta de novo com espera crescente; se continuar sem
+#      resposta, a rodada termina sem erro e sem chutar, e a do dia seguinte tenta de novo (o prazo do INPI é de 60 dias);
+#   3. o download da RPI retoma de onde parou (curl -C -) e confere o ZIP; RPI que não baixou fica para a próxima rodada;
+#   4. roda todo dia: em dia sem RPI nova termina em segundos; às segundas e sextas restaura a base do CNPJ do cache só para
+#      ela não ser apagada por falta de uso (o GitHub apaga cache sem acesso há 7 dias).
+# No ramo marca-risco (teste, a cada push) faz tudo, mas só conta: nada é enviado (e a Arizona só aceita o token do main).
+on:
+  schedule:
+    - cron: '17 15 * * *'   # 12h17 de Brasília (a RPI sai na terça de manhã)
+  workflow_dispatch:
+    inputs:
+      rpis:
+        description: 'Forçar RPIs (ex.: 2916 2917). Vazio = as novas desde a última processada.'
+        required: false
+        default: ''
+  push:
+    branches: [marca-risco]
+    paths: ['.github/workflows/marca-risco.yml', 'ferramentas/radar/rpi.py', 'ferramentas/radar/marca_risco.py', 'ferramentas/radar/radar.py', 'ferramentas/radar/teste_rpi.py']
+permissions:
+  contents: read
+  actions: read            # só para listar o cache (achar a base do CNPJ completa)
+  id-token: write          # token OIDC do GitHub, conferido pela Arizona (sem senha guardada)
+concurrency:
+  group: marca-risco
+  cancel-in-progress: false
+env:
+  SEMENTE: '2900'          # usada só na primeira rodada, sem marca no cache (uma RPI que certamente existe)
+  PRIMEIRA: '2'            # na primeira rodada, processa as 2 últimas RPIs
+  MAX_RPIS: '4'            # no máximo 4 RPIs por rodada (prazo do INPI: 60 dias)
+  MARCA: ${{ github.event_name == 'push' && 'radar-risco-teste-ultima-' || 'radar-risco-ultima-' }}
+jobs:
+  rpi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      PENDENTES: ${{ steps.r.outputs.PENDENTES }}
+      ULT: ${{ steps.r.outputs.ULT }}
+      BASE: ${{ steps.base.outputs.BASE }}
+      MANTEM: ${{ steps.r.outputs.MANTEM }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Testes sem internet (busca da RPI e separação dos casos)
+        run: python3 ferramentas/radar/teste_rpi.py
+      - name: Última RPI já processada
+        uses: actions/cache/restore@v4
+        with:
+          path: ultima.txt
+          key: ${{ env.MARCA }}${{ github.run_id }}
+          restore-keys: ${{ env.MARCA }}
+      - name: Acha a RPI mais recente (sem número fixo, tolerando quedas de conexão)
+        id: r
+        env:
+          FORCADAS: ${{ github.event.inputs.rpis }}
+        run: |
+          case "$(date -u +%u)" in 1|5) echo "MANTEM=sim" >> $GITHUB_OUTPUT ;; esac
+          if [ -n "$FORCADAS" ]; then
+            if ! echo "$FORCADAS" | grep -qE '^[0-9]{4}( [0-9]{4}){0,3}$'; then echo "::error::rpis: até 4 números de 4 dígitos separados por espaço"; exit 1; fi
+            echo "PENDENTES=$FORCADAS" >> $GITHUB_OUTPUT; echo "ULT=" >> $GITHUB_OUTPUT; echo "RPIs forçadas: $FORCADAS"; exit 0
+          fi
+          FEITA=$(grep -oE '^[0-9]{4}$' ultima.txt 2>/dev/null | head -1 || true)
+          echo "última processada: ${FEITA:-nenhuma}"
+          set +e; ULT=$(python3 ferramentas/radar/rpi.py ultima --desde "${FEITA:-$SEMENTE}"); st=$?; set -e
+          if [ $st -ne 0 ] || [ -z "$ULT" ]; then
+            echo "::warning::O INPI não respondeu de forma conclusiva agora; a rodada de amanhã tenta de novo"; exit 0
+          fi
+          if [ -n "$FEITA" ]; then INI=$((FEITA + 1)); else INI=$((ULT - PRIMEIRA + 1)); fi
+          [ $INI -lt $((ULT - MAX_RPIS + 1)) ] && INI=$((ULT - MAX_RPIS + 1))
+          P=$( [ $INI -le $ULT ] && seq -s ' ' $INI $ULT || true )
+          echo "ULT=$ULT" >> $GITHUB_OUTPUT; echo "PENDENTES=$P" >> $GITHUB_OUTPUT
+          echo "::notice::Última RPI publicada: $ULT. A processar: ${P:-nenhuma}"
+      - name: Acha a base do CNPJ completa no cache (guardada pelo radar de empresas novas)
+        id: base
+        if: steps.r.outputs.PENDENTES != '' || steps.r.outputs.MANTEM == 'sim'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key radar-rf- --limit 500 --json key -q '.[].key' > chaves.txt || true
+          B=$(python3 - <<'PY'
+          import re, collections
+          arqs = {f'Empresas{i}' for i in range(10)} | {f'Estabelecimentos{i}' for i in range(10)}
+          tem = collections.defaultdict(set)
+          for k in open('chaves.txt').read().split():
+              m = re.fullmatch(r'radar-rf-(\d{4}-\d{2})-(\w+)', k)
+              if m: tem[m.group(1)].add(m.group(2))
+          ok = sorted(b for b, s in tem.items() if arqs <= s)
+          print(ok[-1] if ok else '')
+          PY
+          )
+          echo "BASE=$B" >> $GITHUB_OUTPUT
+          if [ -z "$B" ]; then echo "::warning::Nenhuma base do CNPJ completa no cache agora (o radar de empresas novas ainda está baixando a do mês); a rodada de amanhã tenta de novo"; else echo "::notice::Base do CNPJ no cache: $B"; fi
+
+  casos:
+    needs: rpi
+    if: needs.rpi.outputs.PENDENTES != '' && needs.rpi.outputs.BASE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Baixa as RPIs (retoma de onde parou e confere o ZIP)
+        id: baixa
+        env:
+          PENDENTES: ${{ needs.rpi.outputs.PENDENTES }}
+        run: |
+          mkdir -p /tmp/rpi && cd /tmp/rpi
+          OK=""; FALHOU=""
+          for n in $PENDENTES; do
+            parado=0; feito=nao
+            for t in $(seq 1 12); do
+              antes=$(stat -c %s RM$n.zip 2>/dev/null || echo 0)
+              if curl -sS -m 900 -C - -A 'ArizonaRadar/1.0 (+https://github.com/ebragas02-eng/radares)' -o RM$n.zip "https://revistas.inpi.gov.br/txt/RM$n.zip"; then
+                if unzip -tq RM$n.zip >/dev/null 2>&1; then feito=sim; break; fi
+                echo "RM$n.zip chegou corrompido: baixa de novo"; rm -f RM$n.zip; continue
+              fi
+              depois=$(stat -c %s RM$n.zip 2>/dev/null || echo 0)
+              if [ "$depois" -gt "$antes" ]; then parado=0; else parado=$((parado + 1)); fi
+              echo "RM$n.zip interrompido (tentativa $t, $depois bytes)"; [ $parado -ge 5 ] && break
+              sleep $(( t < 6 ? 15 * t : 90 ))
+            done
+            if [ $feito = sim ]; then mkdir -p x$n && unzip -o -q RM$n.zip -d x$n && OK="$OK $n"; else FALHOU="$FALHOU $n"; fi
+          done
+          [ -n "$FALHOU" ] && echo "::warning::RPIs que não baixaram agora (ficam para a próxima rodada):$FALHOU"
+          # marca = a maior RPI até onde tudo deu certo (as seguintes à que falhou são refeitas; a Arizona ignora repetidas)
+          M=""; for n in $PENDENTES; do case " $FALHOU " in *" $n "*) break ;; esac; M=$n; done
+          echo "OK=$OK" >> $GITHUB_OUTPUT; echo "MARCA_ATE=$M" >> $GITHUB_OUTPUT
+          echo "baixadas:${OK:- nenhuma}"
+      - name: Separa os casos (indeferimento, oposição, exigência; só empresas sem procurador)
+        if: steps.baixa.outputs.OK != ''
+        env:
+          OK: ${{ steps.baixa.outputs.OK }}
+        run: |
+          XS=""
+          for n in $OK; do
+            f=$(grep -l "numero=\"$n\"" /tmp/rpi/x$n/*.xml 2>/dev/null | head -1); [ -z "$f" ] && f=$(ls /tmp/rpi/x$n/*.xml | head -1)
+            XS="$XS $f"
+          done
+          python3 ferramentas/radar/marca_risco.py $XS /tmp/casos.csv | tee /tmp/casos.log
+          echo "::notice::$(tail -1 /tmp/casos.log)"
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas0.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas0
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas1.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas1
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas2.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas2
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas3.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas3
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas4.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas4
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas5.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas5
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas6.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas6
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas7.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas7
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas8.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas8
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Empresas9.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Empresas9
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos0.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos0
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos1.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos1
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos2.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos2
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos3.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos3
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos4.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos4
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos5.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos5
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos6.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos6
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos7.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos7
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos8.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos8
+          fail-on-cache-miss: true
+      - if: steps.baixa.outputs.OK != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/Estabelecimentos9.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-Estabelecimentos9
+          fail-on-cache-miss: true
+      - name: Acha os e-mails e manda à Arizona (o log mostra só contagens)
+        if: steps.baixa.outputs.OK != ''
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then T=--teste; else T=; fi
+          python3 ferramentas/radar/radar.py risco /tmp/rf /tmp/casos.csv $T | tee /tmp/envio.log
+          echo "::notice::$(grep -E '^casos com e-mail achado' /tmp/envio.log | head -1)${T:+ (teste: nada enviado)}"
+      - name: Grava a última RPI processada
+        if: steps.baixa.outputs.MARCA_ATE != '' && github.event.inputs.rpis == ''
+        run: echo "${{ steps.baixa.outputs.MARCA_ATE }}" > ultima.txt
+      - name: Guarda a marca no cache
+        if: steps.baixa.outputs.MARCA_ATE != '' && github.event.inputs.rpis == ''
+        uses: actions/cache/save@v4
+        with:
+          path: ultima.txt
+          key: ${{ env.MARCA }}${{ steps.baixa.outputs.MARCA_ATE }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  mantem:
+    # restaura a base do CNPJ às segundas e sextas para o GitHub não apagá-la por falta de uso (7 dias)
+    needs: rpi
+    if: needs.rpi.outputs.MANTEM == 'sim' && needs.rpi.outputs.BASE != '' && needs.rpi.outputs.PENDENTES == '' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        arq: [Empresas0, Empresas1, Empresas2, Empresas3, Empresas4, Empresas5, Empresas6, Empresas7, Empresas8, Empresas9, Estabelecimentos0, Estabelecimentos1, Estabelecimentos2, Estabelecimentos3, Estabelecimentos4, Estabelecimentos5, Estabelecimentos6, Estabelecimentos7, Estabelecimentos8, Estabelecimentos9]
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/rf/${{ matrix.arq }}.zip
+          key: radar-rf-${{ needs.rpi.outputs.BASE }}-${{ matrix.arq }}
