@@ -48,17 +48,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Testes sem internet (busca da RPI e separação dos casos)
         run: python3 ferramentas/radar/teste_rpi.py
-      - name: Diagnóstico do acesso ao INPI (só no teste)
-        if: github.event_name == 'push'
-        run: |
-          U='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
-          r=""
-          for url in https://revistas.inpi.gov.br/ https://revistas.inpi.gov.br/rpi/ https://revistas.inpi.gov.br/txt/RM2900.zip https://revistas.inpi.gov.br/txt/RM2915.zip https://www.gov.br/inpi/pt-br; do
-            a=$(curl -sS -m 40 -o /tmp/d.bin -w '%{http_code}' "$url" 2>/dev/null || echo erro); b=$(curl -sS -m 40 -A "$U" -o /tmp/d2.bin -w '%{http_code}' "$url" 2>/dev/null || echo erro)
-            r="$r | ${url#https://} sem-agente=$a navegador=$b $(head -c 2 /tmp/d2.bin | od -An -c | tr -d ' ')"
-          done
-          echo "::notice::$r"
-          curl -sS -m 40 -A "$U" https://revistas.inpi.gov.br/rpi/ | grep -oE 'RM[0-9]{4}\.zip|[Nn][º°o]\.? ?[0-9]{4}' | sort -u | tail -5 | tr '\n' ' ' | sed 's/^/::notice::lista: /'; echo
       - name: Última RPI já processada
         uses: actions/cache/restore@v4
         with:
